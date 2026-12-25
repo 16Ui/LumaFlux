@@ -1,0 +1,88 @@
+// 保持相同的世界空间采样距离。把投影矩阵移出内循环，只在确认候选交点时还原线性深度。
+float TraceDistance(int stepIndex,float phase,float bias) {
+ float u=stepIndex==Steps ? 1.0:(stepIndex-phase)/Steps;
+ return bias+(DistanceCm-bias)*u*u;
+}
+float3 ProjectRay(float4 h) {
+ float3 ndc=h.xyz/max(h.w,1e-8);
+ return float3((ndc.xy*float2(.5,-.5)+.5)*View.ViewRectMinAndSize.zw+View.ViewRectMinAndSize.xy,ndc.z);
+}
+bool InRayView(float4 h,float2 pixel) {
+ float4 rect=View.ViewRectMinAndSize;
+ return h.w>0 && all(pixel>=rect.xy) && all(pixel<rect.xy+rect.zw);
+}
+#if GI_TRACE_PATH == 2
+// 两端像素坐标异或后的最高位给出覆盖整段的最小公共格子。
+// 正 w 区间内投影线段及深度均单调。整段比块内最近表面更近时，才可以跳过。
+bool EmptySpan(float3 a,float3 b) {
+ uint2 delta=uint2(a.xy)^uint2(b.xy);
+ int level=firstbithigh(delta.x|delta.y|1u);
+ if(level>=7) return false;
+ GI_ADD(8,1);
+ float nearest=TraceHiZ.Load(int3(int2(a.xy)>>(level+1),level));
+ return min(a.z,b.z)>nearest+1e-7;
+}
+#endif
+bool Trace(int2 receiver,float3 o,float3 dir,float phase,out int2 hit,out float confidence) {
+ hit=receiver; confidence=0;
+ float depth=ConvertFromDeviceZ(InputDepth.Load(int3(receiver,0)).r);
+ float bias=max(.3,depth*.002),previous=0;
+ if(DistanceCm<=bias) { GI_ADD(3,1); return false; }
+ float4 startClip=mul(float4(o,1),View.TranslatedWorldToClip);
+ float4 dirClip=mul(float4(dir,0),View.TranslatedWorldToClip);
+ bool front=true;
+ int2 lastPixel=-1;
+ [loop] for(int i=1;i<=Steps;i++) {
+  float t=TraceDistance(i,phase,bias);
+  float4 h=startClip+t*dirClip;
+  float3 s=ProjectRay(h);
+  if(!InRayView(h,s.xy)) { GI_ADD(2,1); return false; }
+#if GI_TRACE_PATH == 2
+  // 只在四个采样点的组首尝试粗层。不能证明为空则回到原来的逐点测试。
+  if(((i-1)&3)==0 && i+3<=Steps) {
+   float finish=TraceDistance(i+3,phase,bias);
+   float4 endClip=startClip+finish*dirClip;
+   float3 e=ProjectRay(endClip);
+   if(InRayView(endClip,e.xy)) {
+    if(EmptySpan(s,e)) {
+     GI_ADD(9,4);
+     previous=finish; front=true; i+=3; continue;
+    }
+   }
+  }
+#endif
+  int2 q=int2(s.xy);
+  GI_ADD(5,1); GI_ADD(7,all(q==lastPixel)?1:0); lastPixel=q;
+  float z=InputDepth.Load(int3(q,0)).r;
+  bool behind=z>0 && s.z<=z;
+  bool crossing=front && behind;
+  float lo=previous,hi=t;
+  previous=t; front=!behind;
+  if(!crossing) continue;
+  GI_ADD(10,1);
+  // 直接保留二分右端的纹素和深度，避免最终重复采样。
+  [unroll] for(int j=0;j<4;j++) {
+   float mid=(lo+hi)*.5;
+   float3 m=ProjectRay(startClip+mid*dirClip);
+   if(!Inside(int2(m.xy))) break;
+   float mz=InputDepth.Load(int3(int2(m.xy),0)).r;
+   GI_ADD(6,1);
+   if(mz>0 && m.z<=mz) { hi=mid; s=m; z=mz; } else lo=mid;
+  }
+  hit=int2(s.xy);
+  float dz=ConvertFromDeviceZ(s.z)-ConvertFromDeviceZ(z);
+  if(dz<0||dz>ThicknessCm*2||hi<=bias*4||all(hit==receiver)) continue;
+  float4 pointH=mul(float4(float2(hit)+.5,z,1),View.SVPositionToTranslatedWorld);
+  float separation=length(pointH.xyz/pointH.w-o);
+  if(separation<=bias*4) continue;
+  float facing=dot(Normal(hit),-dir);
+  float2 uv=(s.xy-View.ViewRectMinAndSize.xy)/View.ViewRectMinAndSize.zw;
+  float2 edge=min(uv,1-uv);
+  confidence=smoothstep(0,1,min(edge.x,edge.y)*12)*(1-saturate((hi-bias)/(DistanceCm-bias)))
+   *(1-smoothstep(ThicknessCm*.5,ThicknessCm*2,dz))*smoothstep(bias*4,bias*8,min(hi,separation))*smoothstep(0,.15,facing);
+  GI_ADD(4,confidence>.001 ? 0:1);
+  return confidence>.001;
+ }
+ GI_ADD(3,1);
+ return false;
+}

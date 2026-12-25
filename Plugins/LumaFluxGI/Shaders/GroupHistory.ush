@@ -1,0 +1,124 @@
+// 一组对应一个探针。四个线程各检查一个重投影邻居，组长一次性决定历史。
+// UE 的方向概率与整探针复用是两件事。拒绝复用仍保留原生概率所需的权重。
+groupshared uint2 LFSharedCoord[4];
+groupshared float LFSharedPDF[4];
+groupshared float LFSharedPart[4];
+groupshared float LFSharedPlane[4];
+groupshared float LFSharedInvWeight;
+
+void LFPrepareHistory(uint2 Atlas, uint Index, uint2 Pixel, float2 UV, float Depth, float3 Position, uint Lane)
+{
+    float2 Screen=(UV-View.ScreenPositionScaleBias.wz)/View.ScreenPositionScaleBias.xy;
+    float3 Last=GetHistoryScreenPosition(Screen,UV,ConvertToDeviceZ(Depth));
+    float2 Prev=Last.xy*ProbeHistoryScreenPositionScaleBias.xy+ProbeHistoryScreenPositionScaleBias.wz;
+    uint Jitter=(FixedJitterIndex<0 ? ((int)View.StateFrameIndexMod8-1)%8 : FixedJitterIndex);
+    float2 Grid=GetScreenTileCoordFromScreenUV(Prev,Jitter);
+    float2 Limit=float2(ScreenProbeViewSize-1u);
+    bool InView=all(Prev<=ImportanceSamplingHistoryUVMinMax.zw+.5f*View.BufferSizeAndInvSize.zw)
+             && all(Prev>=ImportanceSamplingHistoryUVMinMax.xy-.5f*View.BufferSizeAndInvSize.zw);
+    uint Flags=View.PostVolumeUserFlags;
+    bool Fast=(Flags & 0x00800000u)!=0u;
+    uint Class=0u;
+    bool Candidate=false;
+    // 前四个线程的空间查询仍可合作处理多个灯球，不引入跨 wave 的 lane 编号假设。
+    [branch] if (Lane<4u)
+    {
+        uint2 Offset=uint2(Lane&1u,Lane>>1u);
+        uint2 Coord=uint2(clamp(Grid+float2(Offset),0.f,Limit));
+        float Part=0.f, Plane=-1.f, PDFWeight=0.f;
+        [branch] if (InView)
+        {
+            float3 N=GetScreenProbeNormal(Atlas);
+            float3 Q=HistoryScreenProbeTranslatedWorldPosition[Coord];
+            float Dist=abs(dot(float4(Q,-1),float4(N,dot(Position,N))))/Depth;
+            PDFWeight=(GetScreenProbeDepth(Coord,HistoryScreenProbeSceneDepth)>=0 &&
+                       Dist*Dist<0.00033219280949f) ? 1.f : 0.f;
+            // 第一级：切镜、强制更新、越界、动态表面和满队列反馈先退出，避免无用的空间查询。
+            bool Spatial=(Flags&0x80008u)==0x80008u;
+            uint Guard=Spatial ? ((Flags>>4u)&255u) : 0u;
+            Candidate=(Flags&0x30000u)==0x20000u && all(Grid>=0.f) && all(Grid<Limit) &&
+                      LFHistoryCandidate(Atlas,Index,Pixel,Prev);
+#if LF_DYNAMIC_PROBES == 2
+            uint Tail=LFLastQueue[5], Count=Tail&0x7fffffffu;
+            Candidate=Candidate && (Guard!=0u || (Tail&0x80000000u)!=0u ||
+                (View.StateFrameIndexMod8&3u)==0u || Count==0u || LFLastQueue[0]*100u<97u*Count);
+#endif
+            [branch] if (Candidate && Spatial)
+            {
+                Class=LFReceiverRisk(Position,Guard);
+                // 四帧到期必然也是两帧到期，提前拒绝不改变原刷新相位。
+                Candidate=Class==0u || (Class==2u && !LFRefreshDue(Atlas,4u));
+            }
+            [branch] if (Candidate)
+            {
+                float3 Delta=Q+DFFastLocalSubtractDemote(PrimaryView.PreViewTranslation,PrimaryView.PrevPreViewTranslation)-Position;
+                float H=abs(dot(Delta,N));
+                float Radius=Depth*(Fast?.055f:.04f);
+                if (asfloat(HistoryScreenProbeSceneDepth[Coord])>0 && GetScreenProbeDepth(Coord,HistoryScreenProbeSceneDepth)>=0 &&
+                    H<=Depth*(Fast?.006f:.004f) && dot(Delta,Delta)<Radius*Radius)
+                {
+                    float2 B=1.f-abs(frac(Grid)-float2(Offset));
+                    Plane=H/Depth;
+                    Part=B.x*B.y;
+                }
+            }
+        }
+        LFSharedCoord[Lane]=Coord;
+        LFSharedPDF[Lane]=PDFWeight;
+        LFSharedPart[Lane]=Part;
+        LFSharedPlane[Lane]=Plane;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    [branch] if (Lane==0u)
+    {
+        float Weight=0, MaxPlane=0, Moment=0;
+        uint Support=0u;
+        [unroll] for (uint i=0;i<4u;++i)
+        {
+            float H=max(0.f,LFSharedPlane[i]);
+            Weight+=LFSharedPart[i];
+            MaxPlane=max(MaxPlane,H);
+            Moment+=LFSharedPart[i]*H;
+            Support+=LFSharedPlane[i]>=0.f ? 1u : 0u;
+        }
+        // 第二级：仅当共面邻居与权重充足时，才读三个引导方向的历史亮度。
+        float2 Motion=(Prev-UV)*View.BufferSizeAndInvSize.xy;
+        bool Lit=Class==2u;
+        bool Valid=Candidate && Support>=(Lit?3u:2u) && Weight>=(Lit?.85f:(Fast?.52f:.72f))
+                 && MaxPlane<=(Lit?.003f:.0055f) && length(Motion)<=1.1f*float(ScreenProbeDownsampleFactor);
+        [branch] if (Valid)
+        {
+            uint2 Guide=min(uint2(8.f*ScreenProbeWorldNormal[Atlas]),7u);
+            float2 Moments=0, Range=float2(1e20f,0), Peak=float2(1e30f,0);
+            const float3 Y=float3(.2126f,.7152f,.0722f);
+            [unroll] for (uint j=0;j<4u;++j)
+            {
+                if (LFSharedPlane[j]>=0.f)
+                {
+                    uint2 A=LFSharedCoord[j]*8u+Guide;
+                    float Base=dot(HistoryScreenProbeRadiance.Load(int3(A,0)).xyz,Y)*PrevInvPreExposure;
+                    float3 X=HistoryScreenProbeRadiance.Load(int3(A^uint2(2u,0u),0)).xyz;
+                    float3 Z=HistoryScreenProbeRadiance.Load(int3(A^uint2(0u,2u),0)).xyz;
+                    float Extra=dot(X+Z,Y)*PrevInvPreExposure*.5f;
+                    float L=.5f*(Base+Extra), P=max(Base,Extra);
+                    Peak=float2(min(Peak.x,P),max(Peak.y,P));
+                    Range=float2(min(Range.x,L),max(Range.y,L));
+                    Moments+=LFSharedPart[j]*float2(L,L*L);
+                }
+            }
+            if (Lit)
+            {
+                float Span=(Peak.y-Peak.x)/(Peak.y+Peak.x+.001f);
+                bool Moving=(Flags&4u)!=0u;
+                bool Quiet=Support==4u && Weight>.98f && MaxPlane<.001f && Span<.12f &&
+                           (Moving || Peak.y*View.PreExposure<.012f);
+                Valid=!(Moving && Peak.y*View.PreExposure<.004f) && Span<.78f && !LFRefreshDue(Atlas,Quiet?4u:2u);
+            }
+            Valid=Valid && LFReuseByConfidence(Atlas,Motion,Weight,Support,MaxPlane,Range,Moments,Moment);
+            if (Valid && (Flags&0x80008u)!=0x80008u) Valid=!LFSpatialChanged(Position,0.f);
+        }
+        LFSharedInvWeight=Valid ? rcp(max(Weight,.001f)) : 0.f;
+    }
+    // 任何失效分支都必须走到这里。方向线程只能在本次广播后返回。
+    GroupMemoryBarrierWithGroupSync();
+}

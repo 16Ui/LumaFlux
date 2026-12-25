@@ -1,0 +1,14 @@
+*.log
+.env*
+.vs/
+.idea/
+__pycache__/
+*.pyc
+*.plan
+*.onnx
+*.dll
+*.exe
+Binaries/
+Saved/
+Intermediate/
+DerivedDataCache/

@@ -1,0 +1,40 @@
+// 0 = 沿用原置信度，1 = 立即追踪，2 = 仅允许稳定接收面交错更新。
+// CPU 确认所有上传球均为缓慢变化的点光后，才能将其与 GPU 几何包络分开。
+uint LFReceiverRisk(float3 TranslatedPosition, uint Guard)
+{
+    if (Guard==0u || LFSpatialMask==0u || LFSpatialMask==0xffffffffu || LFSpatialCount>32u)
+    {
+        bool Dirty=false;
+        if (WaveIsFirstLane()) Dirty=LFSpatialChanged(TranslatedPosition,0.f);
+        return WaveReadLaneFirst(Dirty) ? 1u : 0u;
+    }
+
+    float3 P=TranslatedPosition-View.TranslatedWorldCameraOrigin.xyz;
+    if (LFDenseMap())
+    {
+        // GPU 运动物体均写入位图。溢出、哈希碰撞或小半径灯写入同格时保守重算。
+        if (LFSpatialHeads[0]!=0u) return 1u;
+        int3 Cell=LFFineCell(P,0u);
+        uint Word=LFSpatialHeads[LFRowWord(Cell,0u)];
+        if ((Word & (1u << (asuint(Cell.x)&31u)))!=0u) return 1u;
+    }
+    else if ((View.PostVolumeUserFlags&4u)!=0u) return 1u;
+
+    // 不以第一个命中的远灯为准，另一盏灯的近区必须具有更高优先级。
+    // 按活跃 lane 分配三帧的灯球，避免单线程串读。
+    uint Priority=0u;
+    float Radius=4.f*float(Guard);
+    uint Width=WaveActiveCountBits(true);
+    [loop] for (uint I=WavePrefixCountBits(true); I<LFSpatialCount; I+=Width)
+    {
+        float4 Light=LFSpatialSpheres[I];
+        float3 Delta=P-Light.xyz;
+        float D2=dot(Delta,Delta);
+        if (D2<=Light.w*Light.w)
+        {
+            Priority=max(Priority,D2<=Radius*Radius ? 2u : 1u);
+        }
+    }
+    Priority=WaveActiveMax(Priority);
+    return Priority==2u ? 1u : (Priority==1u ? 2u : 0u);
+}

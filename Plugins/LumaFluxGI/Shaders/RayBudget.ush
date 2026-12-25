@@ -1,0 +1,67 @@
+// 仅插入 UE 5.8.4 的 ScreenProbeGenerateRaysCS 所在文件。
+// 64 个槽位先由 Lumen 排序。每组细分占据低端三个槽位和高端一个槽位。
+// 保留排序、BRDF 剔除和重要方向，只撤销优先级较低的四分细化。
+#if GENERATE_RAYS_THREADGROUP_SIZE == 8
+float LFParentScore(uint2 Child)
+{
+    uint2 Parent = Child >> 1;
+    // 原生并行排序只写共享数组后半段，前半段仍保存各父方向的原始评分。
+    return asfloat(RaysToRefine[Parent.y * 8u + Parent.x].y);
+}
+
+#endif
+uint LFBudgetRay(uint Slot, uint2 Child, uint Level, uint Probe, uint2 Atlas)
+{
+    uint Original = PackRayInfo(Child, Level);
+#if defined(LF_WORLD_GI)
+    // 配平对照保留原生方向细分，独立保留空组压缩。几何稀疏模式不使用此开关。
+    if ((View.PostVolumeUserFlags & 0x18000000u) == 0x10000000u)
+        return Original;
+#endif
+#if GENERATE_RAYS_THREADGROUP_SIZE == 8
+    // 只支持一层 8x8 → 16x16。原生补点、动态表面、毛发和双面材质保持完整预算。
+    if ((View.PostVolumeUserFlags & 0x20000000u) == 0 ||
+        ScreenProbeTracingOctahedronResolution != 8u || MaxImportanceSamplingOctahedronResolution != 16u ||
+        Probe >= NumUniformScreenProbes || Level != 0u || NumRaysToSubdivide == 0u)
+        return Original;
+
+    bool LowSlot = Slot < 3u * NumRaysToSubdivide;
+    if (!LowSlot && Slot < 64u - NumRaysToSubdivide)
+        return Original;
+    if (GetScreenProbeIsHair(Atlas) || GetScreenProbeIsTwoSidedFoliage(Atlas) ||
+        GetScreenProbeSpeed(Atlas) > 0.1f)
+        return Original;
+
+    uint Rank = LowSlot ? Slot / 3u : 63u - Slot;
+    uint2 BestChild;
+    uint BestLevel;
+    float Unused;
+    UnpackRaySortInfo(RaysToRefine[127u], BestChild, BestLevel, Unused);
+    bool Lean = (View.PostVolumeUserFlags & 0x40000000u) != 0;
+#ifdef LF_ADAPTIVE_GI
+    if ((View.PostVolumeUserFlags & 0x20000u) != 0u)
+    {
+        if ((View.PostVolumeUserFlags & 0x10000u) != 0u)
+            return Original;
+#if defined(LF_LOCAL_GI) && !defined(LF_WORLD_GI)
+        if (LFLocalActive() && (View.PostVolumeUserFlags & 0x80000000u) != 0u)
+        {
+            float2 UV = GetScreenUVFromScreenProbePosition(GetScreenProbeScreenPosition(Probe));
+            float3 P = GetTranslatedWorldPositionFromScreenUV(UV,GetScreenProbeDepth(Atlas));
+            if (LFInsideChange(P,0.f)) return Original;
+        }
+#endif
+        Lean = !LFComplexSurface(Atlas);
+    }
+#endif
+    float Cutoff = max(MinPDFToTrace, LFParentScore(BestChild)) * (Lean ? 0.90f : 0.55f);
+    if (Rank < (Lean ? 1u : 3u) || LFParentScore(Child) >= Cutoff)
+        return Original;
+
+    // 低端三条失活。高端一条退回父级，合成时用原生父级立体角权重 1 替代 4 × 1/4。
+    // 试验配置只用 0、1 两个 mip 层，R16_UINT 的第 15 位可作失活标记。
+    return LowSlot ? (Original | 0x8000u) : PackRayInfo(Child >> 1, 1u);
+#else
+    return Original;
+#endif
+}

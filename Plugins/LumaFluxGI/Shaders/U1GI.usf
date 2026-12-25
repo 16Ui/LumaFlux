@@ -1,0 +1,284 @@
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/DeferredShadingCommon.ush"
+// UE 5.8.4 adapter: cm, translated-world positions, reversed device Z.
+// UE root-parameter parser requires a separate declaration for each global parameter.
+Texture2D InputColor;
+Texture2D InputDepth;
+Texture2D InputNormal;
+Texture2D InputMaterial;
+Texture2D InputBaseColor;
+Texture2D InputVelocity;
+Texture2D RawGI;
+Texture2D TemporalGI;
+Texture2D OldGI;
+Texture2D OldGeometry;
+Texture2D OldMeta;
+RWTexture2D<float4> OutReprojection;
+RWTexture2D<float4> OutGI;
+RWTexture2D<float4> OutGeometry;
+RWTexture2D<float4> OutMeta;
+RWTexture2D<float4> Output;
+int2 Extent;
+int Diagnostics;
+int Stage;
+int Mode;
+int Rays;
+int Steps;
+int FrameIndex;
+int HistoryValid;
+int ValidationCase;
+int CameraCut;
+float4 TruthCurrent;
+float4 TruthPrevious;
+float DistanceCm;
+float ThicknessCm;
+float HistoryWeight;
+float Strength;
+
+#if GI_TRACE_STATS
+RWStructuredBuffer<uint> TraceStats;
+static uint Counts[12];
+#define GI_ADD(k,n) Counts[k]+=(n)
+#else
+#define GI_ADD(k,n)
+#endif
+#if GI_TRACE_PATH == 2
+Texture2D<float> TraceHiZ;
+#endif
+
+float3 Clean(float3 c) { return all(isfinite(c)) ? clamp(c,0,60000) : 0; }
+float3 Physical(float3 c,float inversePreExposure) { return Clean(c*inversePreExposure); }
+float3 ResolveBasic(float3 weightedSum,float confidence,int rayCount) { return Clean(weightedSum/max(confidence,1e-6)*(confidence/rayCount)); }
+float3 Composite(float3 source,float3 gi,float preExposure,float strength,int mode) { return mode==8 ? Clean(gi*preExposure):Clean(source+gi*preExposure*strength); }
+bool Inside(int2 p) { uint4 r=View.ViewRectMinAndSize; return all(p>=int2(r.xy)) && all(p<int2(r.xy+r.zw)); }
+float2 LocalUV(int2 p) { return (float2(p)+.5-View.ViewRectMinAndSize.xy)/View.ViewRectMinAndSize.zw; }
+float3 World(int2 p) {
+ float z=InputDepth.Load(int3(p,0)).r;
+ float4 h=mul(float4(float2(p)+.5,z,1),View.SVPositionToTranslatedWorld);
+ return h.xyz/h.w;
+}
+float3 Normal(int2 p) { return normalize(DecodeNormal(InputNormal.Load(int3(p,0)).rgb)); }
+float3 Diffuse(int2 p) {
+ float4 m=InputMaterial.Load(int3(p,0));
+ return DecodeShadingModelId(m.a)==SHADINGMODELID_DEFAULT_LIT ? DecodeBaseColor(InputBaseColor.Load(int3(p,0)).rgb)*(1-saturate(m.r)) : 0;
+}
+uint Hash(uint x) { x^=x>>16; x*=0x7feb352du; x^=x>>15; x*=0x846ca68bu; return x^(x>>16); }
+float Radical(uint x) { return float(reversebits(x))*2.3283064365386963e-10; }
+bool Project(float3 w,out int2 p,out float2 uv,out float rayDepth) {
+ float4 h=mul(float4(w,1),View.TranslatedWorldToClip);
+ uv=h.xy/max(h.w,1e-8)*float2(.5,-.5)+.5;
+ p=int2(View.ViewRectMinAndSize.xy+uv*View.ViewRectMinAndSize.zw);
+ rayDepth=ConvertFromDeviceZ(h.z/max(h.w,1e-8));
+ return h.w>0 && all(uv>=0) && all(uv<1) && Inside(p);
+}
+#if GI_TRACE_PATH == 0
+bool Trace(int2 receiver,float3 o,float3 dir,float phase,out int2 hit,out float confidence) {
+ hit=receiver; confidence=0;
+ float depth=ConvertFromDeviceZ(InputDepth.Load(int3(receiver,0)).r);
+ float bias=max(.3,depth*.002),previous=0; bool front=true;
+ if(DistanceCm<=bias) { GI_ADD(3,1); return false; }
+ int2 lastPixel=-1;
+ for(int i=1;i<=Steps;i++) {
+  float u=i==Steps ? 1 : (float(i)-phase)/Steps;
+  float t=bias+(DistanceCm-bias)*u*u;
+  int2 q; float2 uv; float rd;
+  if(!Project(o+dir*t,q,uv,rd)) { GI_ADD(2,1); return false; }
+  GI_ADD(5,1); GI_ADD(7,all(q==lastPixel)?1:0); lastPixel=q;
+  float z=InputDepth.Load(int3(q,0)).r;
+  float delta=rd-ConvertFromDeviceZ(z);
+  bool crossing=front && z>0 && delta>=0;
+  float lo=previous,hi=t; previous=t; front=z<=0||delta<0;
+  if(!crossing) continue;
+  GI_ADD(10,1);
+  for(int j=0;j<8;j++) {
+   float mid=(lo+hi)*.5; int2 mp; float2 mu; float md;
+   if(!Project(o+dir*mid,mp,mu,md)) break;
+   GI_ADD(6,1);
+   float mz=InputDepth.Load(int3(mp,0)).r;
+   if(mz>0 && md>=ConvertFromDeviceZ(mz)) hi=mid; else lo=mid;
+  }
+  if(!Project(o+dir*hi,hit,uv,rd)) { GI_ADD(2,1); return false; }
+  GI_ADD(11,2);
+  float hz=InputDepth.Load(int3(hit,0)).r;
+  float dz=rd-ConvertFromDeviceZ(hz),separation=length(World(hit)-o);
+  if(hz<=0||dz<0||dz>ThicknessCm*2||hi<=bias*4||separation<=bias*4||all(hit==receiver)) continue;
+  float facing=dot(Normal(hit),-dir);
+  float2 edge=min(uv,1-uv);
+  confidence=smoothstep(0,1,min(edge.x,edge.y)*12)*(1-saturate((hi-bias)/(DistanceCm-bias)))
+   *(1-smoothstep(ThicknessCm*.5,ThicknessCm*2,dz))*smoothstep(bias*4,bias*8,min(hi,separation))*smoothstep(0,.15,facing);
+  GI_ADD(4,confidence>.001 ? 0:1);
+  return confidence>.001;
+ }
+ GI_ADD(3,1);
+ return false;
+}
+#else
+#include "/LumaFluxGI/ProjectedTrace.ush"
+#endif
+float4 TracePixel(int2 p) {
+ if(InputDepth.Load(int3(p,0)).r<=0) return 0;
+ float3 n=Normal(p),w=World(p),v=normalize(View.TranslatedWorldCameraOrigin-w);
+ float3 t=normalize(cross(abs(n.z)<.99 ? float3(0,0,1):float3(0,1,0),n)),b=cross(n,t);
+ float depth=ConvertFromDeviceZ(InputDepth.Load(int3(p,0)).r);
+ float3 origin=w+n*max(.3,depth*.002),sum=0;
+ float3 diffuse=Diffuse(p)*(1-(.04+.96*pow(1-saturate(dot(n,v)),5)));
+ float total=0; uint scramble=Hash(uint(p.x)*1973u^uint(p.y)*9277u^424242u);
+#if GI_TRACE_STATS
+ [unroll] for(int k=0;k<12;k++) Counts[k]=0;
+ Counts[0]=uint(Rays);
+#endif
+ for(int i=0;i<Rays;i++) {
+  float u=frac((i+.5)/Rays+Radical(uint(FrameIndex)^scramble));
+  float phi=6.2831853*Radical((uint(FrameIndex)*uint(Rays)+uint(i))^Hash(scramble));
+  float3 dir=t*(sqrt(u)*cos(phi))+b*(sqrt(u)*sin(phi))+n*sqrt(1-u);
+  int2 hit; float c;
+  float phase=float(Hash(scramble^uint(FrameIndex)^Hash(uint(i))))/4294967296.0;
+  if(Trace(p,origin,dir,phase,hit,c)) {
+   GI_ADD(1,1);
+   // Read ONLY pre-composite current input; no previous GI in the trace input.
+   sum+=Physical(InputColor.Load(int3(hit,0)).rgb,View.OneOverPreExposure)*diffuse*c;
+   total+=c;
+  }
+ }
+#if GI_TRACE_STATS
+ Counts[11]+=Counts[5]+Counts[6];
+ [unroll] for(int k=0;k<12;k++) InterlockedAdd(TraceStats[(scramble&255u)*12+k],Counts[k]);
+#endif
+ // Original basic stores conditional radiance + confidence. Resolve that once here.
+ return float4(ResolveBasic(sum,total,Rays),saturate(total/Rays));
+}
+int2 HalfReceiver(int2 cell) {
+ int2 rectMin=int2(View.ViewRectMinAndSize.xy);
+ int2 rectMax=rectMin+int2(View.ViewRectMinAndSize.zw)-1;
+ return clamp(cell*2+1,rectMin,rectMax);
+}
+float4 RestoreIndirect(int2 p) {
+ float z=InputDepth.Load(int3(p,0)).r;
+ if(z<=0) return 0;
+ float3 position=World(p),normal=Normal(p);
+ int2 rectMin=int2(View.ViewRectMinAndSize.xy)/2;
+ int2 rectMax=(int2(View.ViewRectMinAndSize.xy+View.ViewRectMinAndSize.zw)-1)/2;
+ int2 base=int2(floor(float2(p)*.5-.5));
+ float4 sum=0; float weightSum=0;
+ for(int y=0;y<=1;y++) for(int x=0;x<=1;x++) {
+  int2 cell=base+int2(x,y);
+  if(any(cell<rectMin)||any(cell>rectMax)) continue;
+  int2 q=HalfReceiver(cell);
+  if(InputDepth.Load(int3(q,0)).r<=0) continue;
+  float agreement=dot(normal,Normal(q));
+  float tolerance=max(.5,ConvertFromDeviceZ(z)*.002);
+  float distance=abs(dot(World(q)-position,normal));
+  if(agreement<.7||distance>tolerance*3) continue;
+  float2 delta=float2(p-q);
+  float weight=exp(-dot(delta,delta)*.3-distance/tolerance)*pow(saturate(agreement),16);
+  sum+=RawGI.Load(int3(cell,0))*weight;
+  weightSum+=weight;
+ }
+ // Do not borrow illumination from a different surface across a depth edge.
+ return weightSum>1e-5 ? sum/weightSum:0;
+}
+[numthreads(8,8,1)]
+void MainCS(uint3 id:SV_DispatchThreadID) {
+ int2 p=int2(id.xy); if(any(p>=Extent)) return;
+ if(Stage==4) {
+  // Execute the SAME conversion/resolve/composite helpers as production, independent of scene light.
+  float3 v=0;
+  if(p.x==0) v=Physical(float3(2,1,.5),4);
+  if(p.x==1) v=Physical(float3(32,16,8),.25);
+  if(p.x==2) v=Composite(float3(2,1,.5),float3(1,2,4),.25,2,7);
+  if(p.x==3) v=Composite(float3(32,16,8),float3(1,2,4),4,2,7);
+  if(p.x==4) v=ResolveBasic(float3(4,2,1),.5,8);
+  if(p.x==5) v=Clean(float3(asfloat(0x7fc00000u),asfloat(0x7f800000u),-1));
+  if(p.x==6) v=Clean(float3(-1,70000,3));
+  if(p.x==7) v=Composite(0,lerp(float3(2,4,6),float3(10,8,6),.9),4,1,8);
+  OutGI[p]=float4(v,1); return;
+ }
+ if(Stage==1 && all(p==0)) {
+  OutMeta[int2(0,0)]=float4(View.ViewRectMinAndSize);
+  OutMeta[int2(1,0)]=float4(View.PreExposure,View.TemporalAAJitter.xy,HistoryValid);
+  OutMeta[int2(2,0)]=float4(View.TemporalAAJitter.zw,View.OneOverPreExposure,CameraCut);
+  float4 oldRect=HistoryValid!=0 ? OldMeta.Load(int3(0,0,0)):float4(View.ViewRectMinAndSize);
+  float2 currUV=(TruthCurrent.xy+View.TemporalAAJitter.xy)*float2(.5,-.5)+.5;
+  float2 prevUV=(TruthPrevious.xy+View.TemporalAAJitter.zw)*float2(.5,-.5)+.5;
+  OutMeta[int2(3,0)]=float4(ValidationCase,Mode,TruthCurrent.w,TruthPrevious.w);
+  OutMeta[int2(4,0)]=float4(View.ViewRectMinAndSize.xy+currUV*View.ViewRectMinAndSize.zw-.5,oldRect.xy+prevUV*oldRect.zw-.5);
+  OutMeta[int2(5,0)]=float4(TruthCurrent.z,TruthPrevious.z,Extent);
+  OutMeta[int2(6,0)]=float4(TruthCurrent.xy,TruthPrevious.xy);
+  OutMeta[int2(7,0)]=float4(HistoryWeight,Strength,Rays,Steps);
+ }
+ if(Stage==3) {
+  float4 source=InputColor.Load(int3(p,0));
+  if(!Inside(p)) { Output[p]=source; return; }
+  float3 gi=Clean(TemporalGI.Load(int3(p,0)).rgb);
+  Output[p]=float4(Composite(source.rgb,gi,View.PreExposure,Strength,Mode),source.a);
+  return;
+ }
+ if(Stage==0 && Mode==10) {
+  int2 first=int2(View.ViewRectMinAndSize.xy)/2;
+  int2 last=(int2(View.ViewRectMinAndSize.xy+View.ViewRectMinAndSize.zw)-1)/2;
+  OutGI[p]=all(p>=first)&&all(p<=last) ? TracePixel(HalfReceiver(p)):0;
+  return;
+ }
+ if(Diagnostics!=0) OutReprojection[p]=float4(-1,-1,0,0);
+ if(!Inside(p)) { OutGI[p]=0; if(Stage==1) OutGeometry[p]=0; return; }
+ if(Stage==0) { OutGI[p]=TracePixel(p); return; }
+ if(Stage==5) { OutGI[p]=RestoreIndirect(p); return; }
+ float z=InputDepth.Load(int3(p,0)).r; float3 n=Normal(p);
+ if(Stage==1) {
+  float4 now=RawGI.Load(int3(p,0)); float3 lo=now.rgb,hi=now.rgb;
+  for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) {
+   int2 q=p+int2(x,y); if(!Inside(q)) continue;
+   float3 c=RawGI.Load(int3(q,0)).rgb; lo=min(lo,c); hi=max(hi,c);
+  }
+  float2 ndc=LocalUV(p)*float2(2,-2)+float2(-1,1);
+  float4 prev=mul(float4(ndc-View.TemporalAAJitter.xy,z,1),View.ClipToPrevClip);
+  float3 prevN=prev.xyz/max(prev.w,1e-8);
+  prevN.xy+=View.TemporalAAJitter.zw;
+  float4 encoded=InputVelocity.Load(int3(p,0)); bool dynamic=encoded.x>0;
+  bool depthKnown=true;
+  if(dynamic) {
+   float3 velocity=DecodeVelocityFromTexture(encoded);
+   // Velocity excludes current/previous jitter, and is current minus previous NDC.
+   prevN.xy=ndc-View.TemporalAAJitter.xy-velocity.xy+View.TemporalAAJitter.zw;
+#if VELOCITY_ENCODE_DEPTH
+   prevN.z=z-velocity.z;
+#else
+   depthKnown=false; // Refuse dynamic history rather than guess previous depth.
+#endif
+  }
+  float2 uv=prevN.xy*float2(.5,-.5)+.5;
+  float4 rect=HistoryValid!=0 ? OldMeta.Load(int3(0,0,0)):float4(View.ViewRectMinAndSize);
+  int2 hp=int2(rect.xy+uv*rect.zw);
+  bool valid=HistoryValid!=0 && depthKnown && z>0 && prev.w>0 && all(uv>=0) && all(uv<1)
+   && all(rect==float4(View.ViewRectMinAndSize)) && all(hp>=int2(rect.xy)) && all(hp<int2(rect.xy+rect.zw));
+  float4 old=0;
+  if(valid) {
+   float4 geo=OldGeometry.Load(int3(hp,0)); old=OldGI.Load(int3(hp,0));
+   // Device-Z comparison remains in previous projection, so no current exposure/projection conversion.
+   valid=geo.w>0 && abs(geo.w-prevN.z)<max(1e-5,abs(prevN.z)*.01) && dot(n,geo.xyz)>.9 && all(isfinite(old));
+  }
+  if(Diagnostics!=0) OutReprojection[p]=float4(rect.xy+uv*rect.zw-.5,valid ? 1 : 0,depthKnown ? 1 : 0);
+  float weight=valid ? HistoryWeight : 0;
+  if(valid && (Mode==10 || Mode==11)) {
+   // These colors are already in scene-linear units. Use the local envelope to
+   // distinguish a change in lighting from a noisy current sample.
+   float3 outside=max(lo-old.rgb,0)+max(old.rgb-hi,0);
+   const float3 luma=float3(.2126,.7152,.0722);
+   float signal=max(.001,dot(max(hi,old.rgb),luma));
+   weight*=1-.85*smoothstep(.1,.6,dot(outside,luma)/signal);
+  }
+  OutGI[p]=float4(Clean(lerp(now.rgb,clamp(old.rgb,lo,hi),weight)),valid ? 1 : 0);
+  OutGeometry[p]=float4(n,z);
+  return;
+ }
+ // Modest full-resolution depth/normal bilateral reconstruction. No M4/M5 claim.
+ float3 sum=0; float weights=0;
+ if(z>0) for(int y=-2;y<=2;y++) for(int x=-2;x<=2;x++) {
+  int2 q=p+int2(x,y); if(!Inside(q)) continue;
+  float qz=InputDepth.Load(int3(q,0)).r; if(qz<=0) continue;
+  float w=exp(-float(x*x+y*y)/4)*pow(saturate(dot(n,Normal(q))),32)
+   *exp(-abs(ConvertFromDeviceZ(z)-ConvertFromDeviceZ(qz))/max(.5,ConvertFromDeviceZ(z)*.01));
+  sum+=Clean(TemporalGI.Load(int3(q,0)).rgb)*w; weights+=w;
+ }
+ OutGI[p]=float4(Clean(sum/max(weights,1e-6)),1);
+}

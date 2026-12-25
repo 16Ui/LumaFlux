@@ -1,0 +1,66 @@
+#ifdef LF_ADAPTIVE_GI
+// 两个 Pass 都调用相同的优先级函数，避免直方图和实际分配不一致。
+// 第 0 桶由从未追踪过的探针独占。光变前的旧数据优先，其次是光变首帧
+// 已追踪但可能从尚未刷新的表面采样的探针。保留原始预算和帧龄排序。
+uint LFRelightBucket(uint Bucket, uint LastTrace, uint LastUse, uint Clip)
+{
+    uint Flags = View.PostVolumeUserFlags;
+#ifdef LF_LOCAL_GI
+    // 球半径和全局响应年龄复用几个标记位，局部范围不能误触发全局加速。
+    if (LFLocalActive()) return Bucket;
+#endif
+    if ((Flags & 0x28000u) != 0x28000u || Bucket == 0u || LastTrace == PROBE_FRAME_INDEX_NEVER_TRACED)
+        return Bucket;
+    uint Elapsed = (Flags >> 12u) & 7u;
+    uint Age = FrameNumber - LastTrace;
+    if (FrameNumber - LastUse > 1u || Clip > 1u || Age < Elapsed)
+        return Bucket;
+    if (Age > Elapsed)
+        return min(Bucket, 1u + Clip);
+    return Elapsed >= 2u ? min(Bucket, 3u + Clip) : Bucket;
+}
+#endif
+
+// 缓存已存在时，用距离层和上次更新帧龄调节刷新频率。
+// 直方图和最后一个桶的原子分配使用同一价格，实际成本统计仍写原始追踪代价。
+uint LFRefreshPrice(uint LastTrace, uint Clip, uint Cost)
+{
+    uint Mode = (View.PostVolumeUserFlags >> 20u) & 3u;
+    // 首次分配必须参与原版的第零桶及超预算降采样逻辑。
+    if (Mode == 0u || LastTrace == PROBE_FRAME_INDEX_NEVER_TRACED)
+        return Cost;
+    uint Age = FrameNumber - LastTrace;
+#ifdef LF_ADAPTIVE_GI
+    // 日光突变期间恢复原生更新权重，仍受当前档位总预算约束。
+    if ((View.PostVolumeUserFlags & 0x30000u) == 0x30000u)
+        return Cost;
+#endif
+    uint DistanceTier = min(Clip, 2u);
+    uint Interval = (Mode == 1u ? 2u : 3u) + DistanceTier;
+    if (Age < Interval)
+        return 0u;
+#ifdef LF_MOTION_REUSE
+    // 大场景中老探针会占满预算。横移时为新显露区域留出更新空间，
+    // 近层衰减较小，随帧龄逐步恢复，避免旧记录长期推迟。
+    float3 Delta = DFFastLocalSubtractDemote(PrimaryView.PreViewTranslation, PrimaryView.PrevPreViewTranslation);
+    float Speed2 = dot(Delta,Delta);
+#ifdef LF_MOTION_PAIR
+    if ((View.PostVolumeUserFlags & 0x80000u) == 0u)
+        Speed2 = 0.0f;
+#endif
+    if (Speed2 > 0.01f && Speed2 < 6400.0f)
+    {
+        uint Deadline = (Mode == 1u ? 64u : 96u) + DistanceTier * 32u;
+        if (Age >= Deadline)
+            return Cost;
+        uint ExtraCost = (Mode == 1u ? (Cost + 1u) / 2u : Cost) + DistanceTier;
+        return Cost + (Age * 4u < Deadline * 3u ? ExtraCost : (ExtraCost + 1u) / 2u);
+    }
+#endif
+    // 只对较新的记录提高调度代价。延迟太久时恢复原始优先级与代价。
+    uint Limit = Interval * 4u;
+    if (Age >= Limit)
+        return Cost;
+    uint Extra = Mode == 1u ? (Cost + 1u) / 2u : Cost;
+    return Cost + (Age < 2u * Interval ? Extra : Extra / 2u);
+}

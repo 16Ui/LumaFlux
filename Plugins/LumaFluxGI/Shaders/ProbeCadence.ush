@@ -1,0 +1,42 @@
+// 每个 2×2 探针块共享刷新相位。1、2、4、8 帧周期彼此嵌套，
+// 跨档时最多 8 帧一定遇到一次强制重算。没有跨帧的计数器或随机数。
+bool LFRefreshDue(uint2 Atlas, uint Period)
+{
+    uint2 Tile = Atlas >> 1u;
+    uint Phase = (Tile.x & 1u) | ((Tile.y & 1u) << 1u) | (((Tile.x ^ Tile.y) & 2u) << 1u);
+    return ((Phase ^ View.StateFrameIndexMod8) & (Period - 1u)) == 0u;
+}
+
+// 输入均为整颗探针共享的量，不能让同一颗探针的不同方向选择不同的更新周期。
+// 与诊断版共用同一裁决，避免把低置信度误报为周期刷新。
+uint LFConfidenceDecision(uint2 Atlas, float2 PixelMotion, float Weight, uint Neighbors,
+                         float PlaneError, float2 Range, float2 Moments, float PlaneMoment)
+{
+    if ((View.PostVolumeUserFlags & 0x10000u) != 0u || Weight < 0.52f || Neighbors < 2u)
+        return 9u;
+
+    // 只对几何上通过筛选的历史邻居求加权矩。低权重离群值仍通过极差参与风险判断。
+    float InvW = rcp(max(Weight, 0.001f));
+    float Mean = Moments.x * InvW;
+    float Variance = max(0.f, Moments.y * InvW - Mean * Mean);
+    float RelativeSigma = sqrt(Variance) / (Mean + 0.04f);
+    float Contrast = (Range.y-Range.x) / (Range.y+Range.x+0.03f);
+    float Motion = length(PixelMotion) / float(ScreenProbeDownsampleFactor);
+    float Geometry = max(PlaneError * 96.f, PlaneMoment * InvW * 170.f);
+    float Light = max(RelativeSigma * 0.85f, Contrast * 0.55f);
+    float Support = max(1.f - Weight, (4.f - float(Neighbors)) * 0.16f);
+    float Risk = max(Geometry,Light) + 0.48f * Motion + Support;
+
+    // 视差大、平面不可靠或邻域辐射变化大时，执行完整追踪。
+    if (Risk >= 0.95f || Motion > 1.1f || PlaneError > 0.0055f)
+        return PlaneError > 0.0055f ? 10u : 11u;
+    bool Quiet = Risk < 0.24f && Weight > 0.94f && Neighbors == 4u && Motion < 0.32f;
+    uint Period = Quiet ? 8u : (Risk < 0.56f ? 4u : 2u);
+    return LFRefreshDue(Atlas, Period) ? 12u : 13u;
+}
+
+bool LFReuseByConfidence(uint2 Atlas, float2 PixelMotion, float Weight, uint Neighbors,
+                         float PlaneError, float2 Range, float2 Moments, float PlaneMoment)
+{
+    return LFConfidenceDecision(Atlas,PixelMotion,Weight,Neighbors,PlaneError,Range,Moments,PlaneMoment)==13u;
+}

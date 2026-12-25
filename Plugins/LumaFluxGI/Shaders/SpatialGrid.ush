@@ -1,0 +1,234 @@
+#ifndef LF_SPATIAL_GRID_INCLUDED
+#define LF_SPATIAL_GRID_INCLUDED
+
+// All coordinates are relative to this view's camera, in cm. A sphere is
+// inserted for points, near cache cells and far cache cells. Pre-expanding
+// by each class's maximum margin lets most queries visit one cell per
+// occupied level. The final sphere test always uses the actual probe margin.
+StructuredBuffer<float4> LFSpatialSpheres;
+uint LFSpatialCount;
+uint LFSpatialMask;
+
+float LFSpatialPadding(uint SizeClass)
+{
+    return SizeClass == 0u ? 0.f : (SizeClass == 1u ? 256.f : 1152.f);
+}
+
+int3 LFSpatialCell(float3 P, uint Level)
+{
+    // 512, 1024, 2048, ... . Saturation folds distant cells together safely:
+    // the exact test below is independent of this lossy key.
+    return int3(clamp(floor(P / float(512u << Level)), -1048576.f, 1048576.f));
+}
+
+uint LFSpatialBucket(int3 Cell, uint Level, uint SizeClass)
+{
+    uint3 C = asuint(Cell);
+    uint H = (C.x * 73856093u) ^ (C.y * 19349663u) ^ (C.z * 83492791u);
+    H ^= (Level + 16u * SizeClass) * 0x9e3779b9u;
+    H = (H ^ (H >> 16u)) * 0x7feb352du;
+    return 6u + ((H ^ (H >> 15u)) & (LFSpatialMask & 0x7fffffffu));
+}
+
+// 只有密集快照使用位图。一个字保存同一行相邻 32 个格子。
+// 同桶冲突只会多标记，不会擦除其他物体。MAX_uint 仍保留给全量精确测试。
+bool LFDenseMap()
+{
+    return (LFSpatialMask & 0x80000000u) != 0u && LFSpatialMask != 0xffffffffu;
+}
+
+int3 LFFineCell(float3 P,uint Kind)
+{
+    float Pitch = Kind == 0u ? 48.f : (Kind == 1u ? 256.f : 1024.f);
+    return int3(clamp(floor(P/Pitch),-1048576.f,1048576.f));
+}
+
+uint LFRowWord(int3 Cell,uint Kind)
+{
+    return LFSpatialBucket(int3(Cell.x >> 5,Cell.yz),0u,Kind);
+}
+
+#ifdef LF_SPATIAL_BUILD
+#include "/Engine/Private/ComputeShaderUtils.ush"
+RWStructuredBuffer<uint> RWLFSpatialHeads;
+RWStructuredBuffer<uint> RWLFSpatialLinks;
+#if defined(LF_GPU_SCENE)
+#include "/LumaFluxGI/SceneMotion.ush"
+#endif
+
+void LFSpatialInsert(uint Bucket, uint Slot)
+{
+    // Zero is the null pointer. Every slot has exactly one writer and is
+    // consumed only after the RDG UAV -> SRV transition, never during build.
+    uint Previous;
+    InterlockedExchange(RWLFSpatialHeads[Bucket], Slot + 1u, Previous);
+    RWLFSpatialLinks[Slot] = Previous;
+}
+
+[numthreads(64, 1, 1)]
+void LFBuildSpatialGridCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+{
+    uint Index = GetUnWrappedDispatchThreadId(GroupId, GroupIndex, 64u);
+    float4 S;
+    if (Index < LFSpatialCount)
+    {
+        S = LFSpatialSpheres[Index];
+        if (S.w <= 0.f) return;
+    }
+    else
+    {
+#if defined(LF_GPU_SCENE)
+        if (!LFReadMotion(Index-LFSpatialCount,S)) return;
+#else
+        return;
+#endif
+    }
+    float3 A = abs(S.xyz);
+    float Guard = max(0.001f, max(max(A.x, A.y), max(A.z, S.w)) * 1.e-6f);
+    [unroll]
+    for (uint SizeClass = 0u; SizeClass < 3u; ++SizeClass)
+    {
+        uint Base = Index * 24u + SizeClass * 8u;
+        float Extent = S.w + LFSpatialPadding(SizeClass) + Guard;
+        if (LFDenseMap())
+        {
+            int3 A0 = LFFineCell(S.xyz - Extent,SizeClass);
+            int3 A1 = LFFineCell(S.xyz + Extent,SizeClass);
+            // 大半径灯光使用原来的精确链表。限定构建工作量，无截断。
+            if (any(A1-A0 > 10))
+            {
+                // GPU 变换的极大物体不能使用仅为 CPU 区域分配的链表槽，保守失效。
+                if (Index >= LFSpatialCount)
+                {
+                    InterlockedOr(RWLFSpatialHeads[0],1u);
+                    return;
+                }
+                LFSpatialInsert(3u + SizeClass,Base);
+                continue;
+            }
+            uint Left = 0xffffffffu << (asuint(A0.x) & 31u);
+            uint Right = 0xffffffffu >> (31u - (asuint(A1.x) & 31u));
+            bool SameWord = (A0.x >> 5) == (A1.x >> 5);
+            [loop] for (int Zi=A0.z;Zi<=A1.z;++Zi)
+            [loop] for (int Yi=A0.y;Yi<=A1.y;++Yi)
+            {
+                uint First=LFRowWord(int3(A0.x,Yi,Zi),SizeClass);
+                InterlockedOr(RWLFSpatialHeads[First],SameWord ? (Left & Right) : Left);
+                if (!SameWord)
+                    InterlockedOr(RWLFSpatialHeads[LFRowWord(int3(A1.x,Yi,Zi),SizeClass)],Right);
+            }
+            continue;
+        }
+        // Smallest power-of-two cell strictly larger than the diameter.
+        // Very large bounds and any rounded-up span > 2 cells spill into
+        // an always-queried list instead of truncating their AABB.
+        uint Level = uint(max(0, int(firstbithigh(uint(clamp(Extent, 1.f, 8388608.f)))) - 7));
+        int3 Lo = LFSpatialCell(S.xyz - Extent, Level);
+        int3 Hi = LFSpatialCell(S.xyz + Extent, Level);
+        if (Level >= 16u || any(Hi - Lo > 1))
+        {
+            LFSpatialInsert(3u + SizeClass, Base);
+            continue;
+        }
+        InterlockedOr(RWLFSpatialHeads[SizeClass], 1u << Level);
+        uint Slot = Base;
+        [loop]
+        for (int Z = Lo.z; Z <= Hi.z; ++Z)
+        [loop]
+        for (int Y = Lo.y; Y <= Hi.y; ++Y)
+        [loop]
+        for (int X = Lo.x; X <= Hi.x; ++X)
+        {
+            LFSpatialInsert(LFSpatialBucket(int3(X,Y,Z), Level, SizeClass), Slot);
+            ++Slot;
+        }
+    }
+}
+#endif
+
+#ifdef LF_SPATIAL_QUERY
+StructuredBuffer<uint> LFSpatialHeads;
+StructuredBuffer<uint> LFSpatialLinks;
+
+bool LFSpatialHit(uint Index, float3 P, float Margin)
+{
+    float4 S = LFSpatialSpheres[Index];
+    float3 Delta = P - S.xyz;
+    float Radius = S.w + Margin;
+    return dot(Delta, Delta) <= Radius * Radius;
+}
+
+bool LFSpatialChain(uint Head, float3 P, float Margin)
+{
+    // Hash collisions, including duplicate keys for a single sphere, only
+    // add exact tests. Never cap traversal or overwrite another candidate.
+    [loop]
+    while (Head != 0u)
+    {
+        uint Slot = Head - 1u;
+        if (LFSpatialHit(Slot / 24u, P, Margin)) return true;
+        Head = LFSpatialLinks[Slot];
+    }
+    return false;
+}
+
+bool LFSpatialChanged(float3 TranslatedPosition, float Margin)
+{
+    if (LFSpatialMask == 0u)
+        return LFLocalActive() && LFInsideChange(TranslatedPosition, Margin);
+    if (LFSpatialCount == 0u) return false;
+
+    float3 P = TranslatedPosition - View.TranslatedWorldCameraOrigin.xyz;
+    uint SizeClass = Margin == 0.f ? 0u : (Margin <= 256.f ? 1u : 2u);
+    float Extra = max(0.f, Margin - LFSpatialPadding(SizeClass));
+    // Nonstandard, huge clipmaps can cover more cells than there are spheres.
+    // Keep that case exact without a cubic walk through empty space.
+    if (Extra > 4096.f || LFSpatialMask == 0xffffffffu || LFSpatialMask == 0x7ffffffeu)
+    {
+        // GPU 运动包络只存在于位图，不能以 CPU 的球列表代替超大范围查询。
+        if ((View.PostVolumeUserFlags & 0x80004u) == 0x80004u) return true;
+        [loop]
+        for (uint I = 0u; I < LFSpatialCount; ++I)
+            if (LFSpatialHit(I, P, Margin)) return true;
+        return false;
+    }
+
+    if (LFDenseMap() && LFSpatialHeads[0]!=0u) return true;
+    if (LFSpatialChain(LFSpatialHeads[3u + SizeClass], P, Margin)) return true;
+    if (LFDenseMap())
+    {
+        // 对超出预膨胀量的查询覆盖完整邻域。常规屏幕探针只读一个 32 位字。
+        int3 A0=LFFineCell(P-Extra,SizeClass);
+        int3 A1=LFFineCell(P+Extra,SizeClass);
+        [loop] for(int Zi=A0.z; Zi<=A1.z; ++Zi)
+        [loop] for(int Yi=A0.y; Yi<=A1.y; ++Yi)
+        [loop] for(int Xi=A0.x; Xi<=A1.x; ++Xi)
+        {
+            uint Word=LFSpatialHeads[LFRowWord(int3(Xi,Yi,Zi),SizeClass)];
+            if ((Word & (1u << (asuint(Xi) & 31u))) != 0u) return true;
+        }
+        return false;
+    }
+    uint Levels = LFSpatialHeads[SizeClass];
+    [loop]
+    while (Levels != 0u)
+    {
+        uint Level = firstbitlow(Levels);
+        Levels &= Levels - 1u;
+        int3 Lo = LFSpatialCell(P - Extra, Level);
+        int3 Hi = LFSpatialCell(P + Extra, Level);
+        [loop]
+        for (int Z = Lo.z; Z <= Hi.z; ++Z)
+        [loop]
+        for (int Y = Lo.y; Y <= Hi.y; ++Y)
+        [loop]
+        for (int X = Lo.x; X <= Hi.x; ++X)
+        {
+            uint Bucket = LFSpatialBucket(int3(X,Y,Z), Level, SizeClass);
+            if (LFSpatialChain(LFSpatialHeads[Bucket], P, Margin)) return true;
+        }
+    }
+    return false;
+}
+#endif
+#endif

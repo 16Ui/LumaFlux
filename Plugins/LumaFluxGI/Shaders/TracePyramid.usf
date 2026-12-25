@@ -1,0 +1,19 @@
+#include "/Engine/Private/Common.ush"
+Texture2D<float> ParentDepth;
+RWTexture2D<float> NearestZ;
+int2 ParentSize;
+int2 LevelSize;
+
+// UE 使用反向 Z。每个块保留最近深度，补齐区域复制边界，避免奇数尺寸漏掉最后一行。
+[numthreads(8,8,1)]
+void ReduceCS(uint3 id : SV_DispatchThreadID)
+{
+ int2 p=int2(id.xy);
+ if(any(p>=LevelSize)) return;
+ int2 q=p*2, end=ParentSize-1;
+ float a=ParentDepth.Load(int3(min(q,end),0));
+ float b=ParentDepth.Load(int3(min(q+int2(1,0),end),0));
+ float c=ParentDepth.Load(int3(min(q+int2(0,1),end),0));
+ float d=ParentDepth.Load(int3(min(q+1,end),0));
+ NearestZ[p]=max(max(a,b),max(c,d));
+}

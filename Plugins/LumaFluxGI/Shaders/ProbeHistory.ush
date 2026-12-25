@@ -1,0 +1,78 @@
+#if defined(LF_DYNAMIC_PROBES) && LF_DYNAMIC_PROBES
+#include "/LumaFluxGI/ProbeCadence.ush"
+#endif
+// 独立复用实验和联合模式共用。常规档按探针交替，队列实验按块轮换。
+bool LFHistoryCandidate(uint2 Atlas, uint Index, uint2 Pixel, float2 PrevUV)
+{
+#ifdef LF_FUSION
+    uint Policy = (View.PostVolumeUserFlags >> 22u) & 3u;
+#else
+    uint Policy = (View.PostVolumeUserFlags >> 24u) & 3u;
+#endif
+    uint Frame = View.StateFrameIndexMod8;
+    bool Scheduled = Policy == 1u ? ((Atlas.x + 2u * Atlas.y + Frame) & 3u) == 0u :
+                     Policy == 2u && ((Atlas.x + Atlas.y + Frame) & 1u) == 0u;
+#ifdef LF_DISPATCH_TILES
+    // 与 16×16 压缩组相同的 2×2 探针块。每四帧强制一次重算，
+    // 其余三帧仍需通过运动、平面、历史权重和边界检查。
+    if (Policy == 2u && (View.PostVolumeUserFlags & 0x40000u) != 0u)
+    {
+        uint2 Tile = Atlas >> 1u;
+        uint Phase = (Tile.x & 1u) | ((Tile.y & 1u) << 1u);
+#if defined(LF_DYNAMIC_PROBES) && LF_DYNAMIC_PROBES
+        // 最长周期到期的格子直接追踪，其他格子再按可用历史选择更短的周期。
+        Scheduled = !LFRefreshDue(Atlas,8u);
+#else
+        Scheduled = Phase != (Frame & 3u);
+#endif
+    }
+#endif
+    if (!Scheduled || Index >= NumUniformScreenProbes ||
+        ScreenProbeTracingOctahedronResolution != 8u || ScreenProbeGatherOctahedronResolution != 8u ||
+        any(Atlas == 0u) || any(Atlas + 1u >= ScreenProbeViewSize))
+        return false;
+
+    // 发生明显屏幕运动时，历史采样点与本帧表面容易错位。
+    float2 Motion = PrevUV * View.BufferSizeAndInvSize.xy - (float2(Pixel) + 0.5f);
+#ifdef LF_MOTION_REUSE
+    // 屏幕滑动不等于表面自身运动。仍拒绝高速跨格、动态表面和镜头切换。
+    float Limit = float(ScreenProbeDownsampleFactor) * (Policy == 1u ? 0.90f : 1.35f);
+#ifdef LF_MOTION_PAIR
+    if ((View.PostVolumeUserFlags & 0x80000u) == 0u)
+        Limit = 1.5f;
+#endif
+    if (View.CameraCut != 0u || dot(Motion, Motion) > Limit * Limit)
+        return false;
+#else
+    if (dot(Motion, Motion) > 2.25f)
+        return false;
+#endif
+    return GetScreenProbeSpeed(Atlas) <= 0.1f &&
+           !GetScreenProbeIsHair(Atlas) && !GetScreenProbeIsTwoSidedFoliage(Atlas);
+}
+
+// 不新增跨 Pass 资源。复用的探针不再需要 PDF，用负的正常半精度数运送 RGB。
+// 指数限制在 1..30，避免零、非规格化数、Inf 和 NaN。正值及零仍是 UE 原生 PDF。
+float LFHistoryEncode(float3 RGB)
+{
+    float3 Level = log2(1.0f + max(0.0f, RGB) * 128.0f) * 2.5f;
+#if defined(LF_HISTORY_DARK_PRECISION)
+    // Linear rounding of the log code crushed inputs below 0.00116. Spend more
+    // of the lowest eight codes on indirect radiance just above black. At and
+    // above code 8, the log codes including the saturation point are unchanged.
+    Level = max(Level, sqrt(8.0f * Level));
+#endif
+    uint3 Code = uint3(min(round(Level), float3(29,31,31)));
+    uint Bits = 0x8000u | ((Code.x + 1u) << 10u) | (Code.y << 5u) | Code.z;
+    return f16tof32(Bits);
+}
+
+float3 LFHistoryDecode(uint Bits)
+{
+    uint3 Code = uint3(((Bits >> 10u) & 31u) - 1u, (Bits >> 5u) & 31u, Bits & 31u);
+    float3 Level = float3(Code);
+#if defined(LF_HISTORY_DARK_PRECISION)
+    Level = min(Level, Level * Level * 0.125f);
+#endif
+    return (exp2(Level * 0.4f) - 1.0f) / 128.0f;
+}

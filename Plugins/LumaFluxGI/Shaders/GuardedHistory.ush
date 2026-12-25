@@ -1,0 +1,193 @@
+#if defined(LF_REUSE_STENCIL)
+Texture2D<UNORM float> ScreenProbeDisocclusion;
+uint LFHasFootprintHistory;
+#endif
+// 每个探针先在 wave 内共享空间查询，再用四个线程检查重投影邻居，最后由组长裁决。
+// UE 的方向概率与整探针复用是两件事。拒绝复用仍保留原生概率所需的权重。
+groupshared uint2 LFSharedCoord[4];
+groupshared float LFSharedPDF[4];
+groupshared float LFSharedPart[4];
+groupshared float LFSharedPlane[4];
+groupshared float LFSharedInvWeight;
+groupshared float2 LFNeighborLight[4];
+
+void LFPrepareHistory(uint2 Atlas, uint Index, uint2 Pixel, float2 UV, float Depth, float3 Position, uint Lane)
+{
+    float2 Limit=float2(ScreenProbeViewSize-1u);
+    float2 Prev=0.f, Grid=0.f;
+    bool InView=false;
+    // Only the waves containing a corner use the projected velocity or UV.
+    [branch] if (WaveActiveAnyTrue(Lane<4u))
+    {
+        float2 Screen=(UV-View.ScreenPositionScaleBias.wz)/View.ScreenPositionScaleBias.xy;
+        float3 Last=GetHistoryScreenPosition(Screen,UV,ConvertToDeviceZ(Depth));
+        Prev=Last.xy*ProbeHistoryScreenPositionScaleBias.xy+ProbeHistoryScreenPositionScaleBias.wz;
+        uint Jitter=(FixedJitterIndex<0 ? ((View.StateFrameIndexMod8+7u)&7u) : FixedJitterIndex);
+        Grid=GetScreenTileCoordFromScreenUV(Prev,Jitter);
+        InView=all(Prev<=ImportanceSamplingHistoryUVMinMax.zw+.5f*View.BufferSizeAndInvSize.zw)
+                 && all(Prev>=ImportanceSamplingHistoryUVMinMax.xy-.5f*View.BufferSizeAndInvSize.zw);
+    }
+    uint Flags=View.PostVolumeUserFlags;
+    bool Fast=(Flags & 0x00800000u)!=0u;
+    uint Class=0u;
+    bool Candidate=false, Young=false;
+    // 只让参与重投影的 wave 查询移动光源。四个邻居不依赖具体的硬件 lane 排列。
+    [branch] if (InView)
+    {
+            bool Spatial=(Flags&0x80008u)==0x80008u;
+            uint Guard=Spatial ? ((Flags>>4u)&255u) : 0u;
+            bool Interior=all(Grid>=0.f) && all(Grid<Limit) &&
+                all(Atlas>0u) && all(Atlas+1u<ScreenProbeViewSize);
+            float2 Displacement=(Prev-UV)*View.BufferSizeAndInvSize.xy;
+            float Travel=length(Displacement);
+            bool StableMotion=Travel<=.23f*View.ViewSizeAndInvSize.x;
+            Candidate=Interior && StableMotion && View.CameraCut==0u && (Flags&0x30000u)==0x20000u &&
+                      Fast && (Flags&0x8200cu)!=0x8200cu &&
+                      Index<NumUniformScreenProbes && !LFRefreshDue(Atlas,8u) &&
+                      GetScreenProbeSpeed(Atlas)<=.1f && !GetScreenProbeIsHair(Atlas) && !GetScreenProbeIsTwoSidedFoliage(Atlas);
+#if LF_DYNAMIC_PROBES == 2
+            uint Tail=LFLastQueue[5], Count=Tail&0x7fffffffu;
+            Candidate=Candidate && (!Spatial || Guard!=0u || (Tail&0x80000000u)!=0u ||
+                (View.StateFrameIndexMod8&3u)==0u || Count==0u || LFLastQueue[0]*100u<97u*Count);
+#endif
+#if defined(LF_REUSE_STENCIL)
+            // The native 64-sample footprint already marks disoccluded
+            // receivers. Their positions can still match a large plane.
+            Candidate=Candidate && LFHasFootprintHistory!=0u;
+            [branch] if (Candidate)
+            {
+                float Footprint=ScreenProbeDisocclusion[Atlas];
+                Young=Footprint>.5f;
+                Candidate=!Young || (Footprint<.9f && !LFRefreshDue(Atlas,2u));
+            }
+#endif
+            [branch] if (Candidate && Spatial)
+            {
+                // 已到强制刷新帧时，风险查询的结果一定会被覆盖。
+                Class=LFReceiverRisk(Position,Guard);
+                // 四帧到期必然也是两帧到期，提前拒绝不改变原刷新相位。
+                Candidate=Class==0u || (Class==2u && !LFRefreshDue(Atlas,4u));
+            }
+    }
+    [branch] if (Lane<4u)
+    {
+        uint2 Offset=uint2(Lane&1u,Lane>>1u);
+        uint2 Coord=uint2(clamp(Grid+float2(Offset),0.f,Limit));
+        float Part=0.f, Plane=-1.f, PDFWeight=0.f;
+        [branch] if (InView)
+        {
+            float3 N=GetScreenProbeNormal(Atlas);
+            float4 Q=HistoryScreenProbeTranslatedWorldPosition[Coord];
+            float3 Delta=Q.xyz+DFFastLocalSubtractDemote(PrimaryView.PreViewTranslation,PrimaryView.PrevPreViewTranslation)-Position;
+            float H=abs(dot(Delta,N));
+            float Dist=H/Depth;
+            bool Covered=asfloat(HistoryScreenProbeSceneDepth[Coord])>0.f;
+            PDFWeight=Covered && Dist*Dist<0.00033219280949f ? 1.f : 0.f;
+            [branch] if (Candidate)
+            {
+                uint Packed=asuint(Q.w);
+                float2 Enc=float2(Packed&1023u,(Packed>>10u)&1023u)*(2.f/1023.f)-1.f;
+                float3 PriorN=OctahedronToUnitVector(Enc);
+                float Alignment=dot(N,PriorN);
+                bool SameSurface=Covered && (Packed&0xfff00000u)==0x3e500000u && Alignment>.965f;
+                float Radius=Depth*((Flags&4u)!=0u?.028f:.050f);
+                if (SameSurface && H<=Depth*((Flags&4u)!=0u?.0025f:.005f) && dot(Delta,Delta)<Radius*Radius)
+                {
+                    float2 B=1.f-abs(frac(Grid)-float2(Offset));
+                    Plane=H/Depth;
+                    Part=B.x*B.y;
+                }
+            }
+        }
+        // 邻居线程各读三个方向。仅有效邻居写入，下面用同一个 Plane 条件保护读取。
+        [branch] if (Plane>=0.f)
+        {
+            uint2 Guide=min(uint2(8.f*ScreenProbeWorldNormal[Atlas]),7u);
+            uint2 A=Coord*8u+Guide;
+            const float3 Y=float3(.2126f,.7152f,.0722f);
+            float Base=dot(HistoryScreenProbeRadiance.Load(int3(A,0)).xyz,Y)*PrevInvPreExposure;
+            float3 X=HistoryScreenProbeRadiance.Load(int3(A^uint2(2u,0u),0)).xyz;
+            float3 Z=HistoryScreenProbeRadiance.Load(int3(A^uint2(0u,2u),0)).xyz;
+            float Extra=dot(X+Z,Y)*PrevInvPreExposure*.5f;
+            LFNeighborLight[Lane]=float2(.5f*(Base+Extra),max(Base,Extra));
+        }
+        LFSharedCoord[Lane]=Coord;
+        LFSharedPDF[Lane]=PDFWeight;
+        LFSharedPart[Lane]=Part;
+        LFSharedPlane[Lane]=Plane;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    [branch] if (Lane==0u)
+    {
+        [branch] if (!Candidate)
+            LFSharedInvWeight=0.f;
+        else
+        {
+            float Weight=0, MaxPlane=0, Moment=0;
+            uint Support=0u;
+            [unroll] for (uint i=0;i<4u;++i)
+            {
+                float H=max(0.f,LFSharedPlane[i]);
+                Weight+=LFSharedPart[i];
+                MaxPlane=max(MaxPlane,H);
+                Moment+=LFSharedPart[i]*H;
+                Support+=LFSharedPlane[i]>=0.f ? 1u : 0u;
+            }
+            // 受缓慢移动的投影光源影响时，仅允许几何和辐射都稳定的邻域跨过一次刷新。
+            float2 Motion=(Prev-UV)*View.BufferSizeAndInvSize.xy;
+            bool Lit=Class==2u;
+            bool SweptShadow=Lit && (Flags&0x81008u)==0x81008u;
+            if (Young)
+                Candidate=Candidate && !Lit && Support>=3u && Weight>.94f && MaxPlane<.0015f;
+            if (SweptShadow)
+                Candidate=Candidate && Support>=3u && Weight>.88f && MaxPlane<.002f;
+            // 先补偿相机运动。残余风险由重投影误差、缺失邻居和深度不确定性共同决定。
+            float Cells=length(Motion)/float(ScreenProbeDownsampleFactor);
+            bool LongTravel=Cells>1.1f;
+            if (LongTravel)
+                Candidate=Candidate && Weight>=.65f && MaxPlane<=.003f &&
+                          !LFRefreshDue(Atlas,(Support>=3u && Weight>.92f && MaxPlane<.001f) ? 4u : 2u);
+            float ErrorSlope=1.4f*float(ScreenProbeDownsampleFactor)*View.ViewSizeAndInvSize.z+MaxPlane+.04f*(1.f-saturate(Weight));
+            float Residual=min(Cells,.06f+Cells*ErrorSlope);
+            Motion*=Residual/max(.0001f,Cells);
+            bool Valid=Candidate && Support>=(Lit?3u:2u) && Weight>=(Lit?.85f:(Fast?.52f:.72f))
+                     && MaxPlane<=(Lit?.003f:.0055f) && length(Motion)<=1.1f*float(ScreenProbeDownsampleFactor);
+            [branch] if (Valid)
+            {
+                float2 Moments=0, Range=float2(1e20f,0), Peak=float2(1e30f,0);
+                [unroll] for (uint j=0;j<4u;++j)
+                {
+                    if (LFSharedPlane[j]>=0.f)
+                    {
+                        float L=LFNeighborLight[j].x, P=LFNeighborLight[j].y;
+                        Peak=float2(min(Peak.x,P),max(Peak.y,P));
+                        Range=float2(min(Range.x,L),max(Range.y,L));
+                        Moments+=LFSharedPart[j]*float2(L,L*L);
+                    }
+                }
+                if (Lit)
+                {
+                    float Span=(Peak.y-Peak.x)/(Peak.y+Peak.x+.001f);
+                    bool Moving=(Flags&4u)!=0u;
+                    float Mean=Moments.x/max(Weight,.0001f);
+                    float Variance=max(0.f,Moments.y/max(Weight,.0001f)-Mean*Mean);
+                    float Spread=(Range.y-Range.x)/(Range.y+Range.x+.003f);
+                    bool Quiet=Support==4u && Weight>.985f && MaxPlane<.001f &&
+                        Span<.28f && Spread<.25f && Peak.y*View.PreExposure>.005f &&
+                        Variance<.035f*(Mean+.005f)*(Mean+.005f) && Cells<.45f;
+                    Valid=!(Moving && Peak.y*View.PreExposure<.004f) && Span<(SweptShadow?.50f:.78f) && !LFRefreshDue(Atlas,Quiet?4u:2u);
+                }
+                // Geometry can stay stationary while a moving occluder changes its
+                // indirect illumination outside every light's explicit influence.
+                // When the three guide directions were effectively black they
+                // cannot certify a dark receiver. Re-trace instead of copying it.
+                if ((Flags&4u)!=0u && Peak.y*View.PreExposure<.005f) Valid=false;
+                Valid=Valid && LFReuseByConfidence(Atlas,Motion,Weight,Support,MaxPlane,Range,Moments,Moment);
+                if (Valid && (Flags&0x80008u)!=0x80008u) Valid=!LFSpatialChanged(Position,0.f);
+            }
+            LFSharedInvWeight=Valid ? rcp(max(Weight,.001f)) : 0.f;
+        }
+    }
+    // 任何失效分支都必须走到这里。方向线程只能在本次广播后返回。
+    GroupMemoryBarrierWithGroupSync();
+}

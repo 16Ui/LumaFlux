@@ -1,0 +1,34 @@
+// 只接受探针级的输入。一个 8×8 组内的 64 个方向必须同时选历史或同时追踪。
+bool LFAllowHistory(uint2 Atlas, float2 Displacement, float Weight, uint Neighbors,
+                    float PlaneError, float2 Range)
+{
+    if ((View.PostVolumeUserFlags & 0x10000u) != 0u || Weight < 0.52f || Neighbors < 2u)
+        return false;
+    // 邻居来自同一历史帧，亮度范围衡量空间变化，不能据此判定当前帧是否开灯。
+    float Contrast = (Range.y - Range.x) / (Range.y + Range.x + 0.03f);
+    float Motion = length(Displacement) / float(ScreenProbeDownsampleFactor);
+    float Edge = max(PlaneError * 135.0f, (4.0f - float(Neighbors)) * 0.24f);
+    float Risk = max(Contrast * 0.8f, Edge) + 0.48f * Motion + (1.0f - Weight);
+    // 基础轮换每四帧强制重算一遍。中风险再缩至两帧，高风险立即重算。
+    uint2 Tile = Atlas >> 1u;
+    return Risk < 0.96f && (Risk < 0.53f || ((Tile.x ^ View.StateFrameIndexMod8) & 1u) != 0u);
+}
+
+// 重算时，轮廓、折角、深度断层附近保留更多重要方向。越界位置直接使用完整预算。
+bool LFComplexSurface(uint2 P)
+{
+    if (any(P == 0u) || any(P + 1u >= ScreenProbeViewSize))
+        return true;
+    float Depth = GetScreenProbeDepth(P);
+    float3 N = GetScreenProbeNormal(P);
+    const int2 Offsets[4] = {int2(1,0),int2(0,1),int2(-1,0),int2(0,-1)};
+    [unroll]
+    for (uint i=0; i<4; ++i)
+    {
+        uint2 Q = uint2(int2(P)+Offsets[i]);
+        if (abs(GetScreenProbeDepth(Q)-Depth) > 0.055f*Depth ||
+            dot(GetScreenProbeNormal(Q),N) < 0.92f)
+            return true;
+    }
+    return false;
+}

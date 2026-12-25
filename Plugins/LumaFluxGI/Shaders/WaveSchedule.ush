@@ -1,0 +1,25 @@
+// 只改变屏幕追踪的线程到槽位映射，其他阶段仍按原探针坐标读写。
+// 每个 8×8 组的后 32 个线程原样保留。前 32 个线程跨相邻探针做分块转置。
+void LFRouteScreenTrace(uint2 Group, uint2 Thread, inout uint2 Atlas, inout uint2 Texel)
+{
+    uint Layout = (View.PostVolumeUserFlags >> 24u) & 3u;
+    if (Layout == 0u || Layout > 2u || ScreenProbeTracingOctahedronResolution != 8u ||
+        Thread.y >= 4u || Group.y >= ScreenProbeViewSize.y)
+        return;
+
+    // 横向末尾凑不够一组时全部走原映射。补点行也不参与重排。
+    uint Width = 1u << Layout;
+    uint Base = Group.x & ~(Width - 1u);
+    if (Base + Width > ScreenProbeViewSize.x)
+        return;
+
+    // 旧采集中失活槽位集中在 6..29。两探针聚集 8..23，四探针聚集 6..29。
+    // 偏移是模 32 旋转；只交换组号低位和线程号高位，不丢弃、不重复。
+    uint Shift = 5u - Layout;
+    uint Lane = Thread.x + Thread.y * 8u;
+    uint Chunk = Group.x - Base;
+    uint Within = Lane & ((1u << Shift) - 1u);
+    uint Slot = ((Chunk << Shift) + Within + (Layout == 1u ? 8u : 6u)) & 31u;
+    Atlas.x = Base + (Lane >> Shift);
+    Texel = uint2(Slot & 7u, Slot >> 3u);
+}

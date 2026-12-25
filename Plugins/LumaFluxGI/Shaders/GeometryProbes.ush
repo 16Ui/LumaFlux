@@ -1,0 +1,35 @@
+// 在规则探针写入之前判断邻居能否覆盖该位置。只读 GBuffer，不读同一 dispatch 正在写的图集。
+bool LFCanReusePlane(uint2 Tile, uint2 Pixel, FScreenProbeMaterial Center)
+{
+    if (!Center.bIsValid || Center.bHair || Center.bHasBackfaceDiffuse || Center.SceneDepth <= 0)
+        return false;
+
+    // 平衡档每三个格子最多退掉一个。稀疏档的偶数行偶数列交点总是保留。
+    // 两档的任意 2x2 插值邻域都至少有一个固定锚点，图案不随帧编号翻转。
+    bool Sparse = (View.PostVolumeUserFlags & 0x10000000) != 0;
+    bool Anchor = Sparse ? (((Tile.x | Tile.y) & 1u) == 0u) : ((Tile.x + Tile.y) % 3u != 0u);
+    uint Step = ScreenProbeDownsampleFactor;
+    uint2 MinPixel = uint2(View.ViewRectMinAndSize.xy);
+    uint2 EndPixel = MinPixel + uint2(View.ViewRectMinAndSize.zw);
+    if (Anchor || any(Pixel < MinPixel + Step) || any(Pixel + Step >= EndPixel))
+        return false;
+
+    // 用世界空间点到切平面的距离，避免将倾斜的完整墙面误判成深度断层。
+    float3 P = GetWorldPositionFromScreenUV((Pixel + 0.5f) * View.BufferSizeAndInvSize.zw, Center.SceneDepth);
+    float Limit = clamp(Center.SceneDepth * 0.002f, 0.35f, 3.0f);
+    const int2 Offsets[8] = {int2(1,0),int2(-1,0),int2(0,1),int2(0,-1),
+                             int2(1,1),int2(-1,1),int2(1,-1),int2(-1,-1)};
+    [unroll]
+    for (int K=0; K<8; ++K)
+    {
+        uint2 UV = uint2(int2(Pixel) + Offsets[K] * int(Step));
+        FScreenProbeMaterial Other = GetScreenProbeMaterial(UV);
+        if (!Other.bIsValid || Other.bHair || Other.bHasBackfaceDiffuse || Other.SceneDepth <= 0 ||
+            dot(Other.WorldNormal, Center.WorldNormal) < 0.985f)
+            return false;
+        float3 Q = GetWorldPositionFromScreenUV((UV + 0.5f) * View.BufferSizeAndInvSize.zw, Other.SceneDepth);
+        if (abs(dot(Q-P, Center.WorldNormal)) > Limit)
+            return false;
+    }
+    return true;
+}

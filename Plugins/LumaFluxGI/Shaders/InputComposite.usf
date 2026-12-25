@@ -1,0 +1,33 @@
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/DeferredShadingCommon.ush"
+Texture2D InputColor, InputDepth, InputNormal, InputMaterial, InputBaseColor, InputVelocity;
+RWTexture2D<float4> Output;
+int2 Extent;
+int Mode;
+[numthreads(8,8,1)]
+void MainCS(uint3 Id : SV_DispatchThreadID) {
+ int2 P = int2(Id.xy);
+ if (any(P >= Extent)) return;
+ float4 C = InputColor.Load(int3(P,0));
+ uint4 Rect = View.ViewRectMinAndSize;
+ if (any(P < int2(Rect.xy)) || any(P >= int2(Rect.xy + Rect.zw))) { Output[P] = C; return; }
+ float Z = InputDepth.Load(int3(P,0)).r;
+ float3 N = DecodeNormal(InputNormal.Load(int3(P,0)).rgb);
+ float4 M = InputMaterial.Load(int3(P,0));
+ float3 Base = DecodeBaseColor(InputBaseColor.Load(int3(P,0)).rgb);
+ float4 EncodedVelocity = InputVelocity.Load(int3(P,0));
+ float2 Velocity = EncodedVelocity.x > 0 ? DecodeVelocityFromTexture(EncodedVelocity).xy : 0;
+ // Diagnostics written before tonemap must be in current pre-exposed units.
+ float3 D = 0;
+ if (Mode == 1) D = Z > 0 ? saturate(ConvertFromDeviceZ(Z) / 2000.0).xxx : 0;
+ if (Mode == 2) D = N * 0.5 + 0.5;
+ if (Mode == 3) D = Base;
+ if (Mode == 4) D = float3(saturate(0.5 + Velocity * 10), EncodedVelocity.x > 0 ? 1 : 0);
+ if (Mode == 5) D = C.rgb * View.OneOverPreExposure;
+ if (Mode == 6) {
+  // Calibration signal, NOT traced GI: establishes diffuse material response and HDR units.
+  bool DefaultLit = DecodeShadingModelId(M.a) == SHADINGMODELID_DEFAULT_LIT;
+  float3 Diffuse = Base * (1.0 - M.r);
+  Output[P] = float4(C.rgb + (Z > 0 && DefaultLit ? Diffuse * float3(0.04,0.01,0.005) * View.PreExposure : 0), C.a);
+ } else Output[P] = float4(D * View.PreExposure, C.a);
+}

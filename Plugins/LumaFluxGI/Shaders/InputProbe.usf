@@ -1,0 +1,27 @@
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/DeferredShadingCommon.ush"
+Texture2D SourceColor, CompositeColor, ProbeDepth, ProbeNormal, ProbeBase, ProbeMaterial, ProbeVelocity;
+RWStructuredBuffer<float4> Samples;
+int4 ProbeRect;
+// Fixed 16x9 spatial grid. All records in a dispatch describe the SAME frame/pixel.
+[numthreads(8,1,1)]
+void ProbeCS(uint3 Id : SV_DispatchThreadID) {
+ uint I=Id.x;
+ if (I>=144) return;
+ int2 Grid=int2(I%16,I/16);
+ int2 P=ProbeRect.xy+min(int2((Grid+0.5)*float2(ProbeRect.zw)/float2(16,9)),ProbeRect.zw-1);
+ float4 C=SourceColor.Load(int3(P,0));
+ float4 O=CompositeColor.Load(int3(P,0));
+ float Z=ProbeDepth.Load(int3(P,0)).r;
+ float4 M=ProbeMaterial.Load(int3(P,0));
+ float4 V=ProbeVelocity.Load(int3(P,0));
+ float2 Velocity=V.x>0?DecodeVelocityFromTexture(V).xy:0;
+ Samples[I*8+0]=C;
+ Samples[I*8+1]=O;
+ Samples[I*8+2]=float4(View.PreExposure,View.OneOverPreExposure,Z,Z>0?ConvertFromDeviceZ(Z):0);
+ Samples[I*8+3]=float4(DecodeNormal(ProbeNormal.Load(int3(P,0)).rgb),0);
+ Samples[I*8+4]=float4(DecodeBaseColor(ProbeBase.Load(int3(P,0)).rgb),0);
+ Samples[I*8+5]=M;
+ Samples[I*8+6]=V;
+ Samples[I*8+7]=float4(Velocity,DecodeShadingModelId(M.a),M.r);
+}

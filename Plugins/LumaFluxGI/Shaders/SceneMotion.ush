@@ -1,0 +1,53 @@
+// 每个 GPU Scene 持久索引独占 4 个 float4。这里只做刚体包围体和变换检测。
+// 不用上一帧屏幕坐标，移动相机时历史与当前包围体仍处于同一世界空间。
+#include "/Engine/Private/SceneData.ush"
+uint LFPrimitiveCount;
+uint LFColdHistory;
+uint LFMotionAudit;
+float3 LFEye;
+#if !defined(LF_PACKED_KEYS)
+StructuredBuffer<uint> LFPrimitiveKeys;
+#endif
+RWStructuredBuffer<float4> RWLFPrimitiveHistory;
+
+bool LFReadMotion(uint LocalIndex, out float4 Bound)
+{
+    Bound = 0.f;
+    if (LocalIndex >= LFPrimitiveCount) return false;
+#if defined(LF_PACKED_KEYS)
+    uint4 Keys = asuint(LFSpatialSpheres[LFSpatialCount + (LocalIndex >> 2u)]);
+    uint Key = Keys[LocalIndex & 3u];
+#else
+    uint Key = LFPrimitiveKeys[LocalIndex];
+#endif
+    FPrimitiveSceneData P = GetPrimitiveData(Key);
+    uint Addr = Key * 4u;
+    float4 Cur = float4(DFHackToFloat(P.ObjectWorldPosition), P.ObjectRadius);
+    uint3 A = asuint(P.LocalToWorld.M[0].xyz);
+    uint3 B = asuint(P.LocalToWorld.M[1].xyz);
+    uint3 C = asuint(P.LocalToWorld.M[2].xyz);
+    uint3 Basis = A * 73856093u ^ B * 19349663u ^ C * 83492791u;
+    uint Tag = Basis.x ^ (Basis.y * 257u) ^ (Basis.z * 65537u);
+    uint4 Meta = LFColdHistory != 0u ? 0u : asuint(RWLFPrimitiveHistory[Addr+3u]);
+    bool Fresh = LFColdHistory != 0u || Meta.x != P.PrimitiveComponentId;
+    float4 Last = Fresh ? Cur : RWLFPrimitiveHistory[Addr];
+    float4 Older = Fresh ? Cur : RWLFPrimitiveHistory[Addr+1u];
+    float4 Oldest = Fresh ? Cur : RWLFPrimitiveHistory[Addr+2u];
+    bool Moved = Fresh || Tag != Meta.y || any(abs(Last-Cur)>0.001f);
+    uint Age = Moved ? 0u : min(Meta.z+1u,3u);
+    RWLFPrimitiveHistory[Addr] = Cur;
+    RWLFPrimitiveHistory[Addr+1u] = Last;
+    RWLFPrimitiveHistory[Addr+2u] = Older;
+    RWLFPrimitiveHistory[Addr+3u] = asfloat(uint4(P.PrimitiveComponentId,Tag,Age,0u));
+    if (LFMotionAudit != 0u)
+    {
+        if (Moved) InterlockedAdd(RWLFSpatialHeads[1],1u);
+        InterlockedAdd(RWLFSpatialHeads[2],1u);
+    }
+    if (Age >= 3u) return false;
+    float3 Lo = min(min(Cur.xyz, Last.xyz), min(Older.xyz, Oldest.xyz));
+    float3 Hi = max(max(Cur.xyz, Last.xyz), max(Older.xyz, Oldest.xyz));
+    float Radius = max(max(Cur.w,Last.w),max(Older.w,Oldest.w));
+    Bound = float4(0.5f*(Lo+Hi) - LFEye, Radius+clamp(Radius*0.55f,12.f,85.f)+0.5f*length(Hi-Lo)+1.f);
+    return true;
+}

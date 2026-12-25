@@ -1,0 +1,23 @@
+// 仅 UE 5.8.4 的独立漫反射 Q4 使用。4x2 个追踪像素共享同一预算。
+// 本文件在第一次组同步后读取原生 GBuffer 缓存，第二次同步前绝不覆盖它。
+groupshared uint LumaTileBudget;
+uint LumaChooseBudget()
+{
+    if ((View.PostVolumeUserFlags & 0x01000000) == 0) return 32u;
+    float z0 = asfloat(SharedMemory0[TILE_PIXEL_COUNT]);
+    float3 n0 = DecompressN(SharedMemory0[0]);
+    float minZ = z0, maxZ = z0, spread = 0.0;
+    [unroll] for (uint i=1; i<TILE_PIXEL_COUNT; ++i)
+    {
+        float z = asfloat(SharedMemory0[TILE_PIXEL_COUNT+i]);
+        float3 dn = DecompressN(SharedMemory0[i]) - n0;
+        minZ = min(minZ,z);
+        maxZ = max(maxZ,z);
+        spread = max(spread,dot(dn,dn));
+    }
+    // 反向 Z 的相对跨度用于识别几何断层。无效点仍沿用 UE 原有的 bTraceRay 判定。
+    if (minZ<=0.0 || spread>0.12 || maxZ-minZ>0.025*maxZ) return 32u;
+    if (spread>0.01 || maxZ-minZ>0.009*maxZ) return 16u;
+    if (spread>0.001 || maxZ-minZ>0.003*maxZ) return 8u;
+    return 4u;
+}

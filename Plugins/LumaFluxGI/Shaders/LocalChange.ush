@@ -1,0 +1,35 @@
+#ifndef LF_LOCAL_CHANGE_INCLUDED
+#define LF_LOCAL_CHANGE_INCLUDED
+// 仅局部实验使用。位置采用当前相机相对世界坐标，单位厘米。
+// 量化误差已在 CPU 端加入半径，避免边缘处漏掉旧位置。
+bool LFLocalActive()
+{
+    return (View.PostVolumeUserFlags & 0xa0000u) == 0xa0000u;
+}
+bool LFInsideChange(float3 Position, float Margin)
+{
+    uint Bits = uint(View.PostVolumeUserFlags);
+#ifdef LF_WORLD_GI
+    // 相机相对的世界 XY 网格，最外列和行延伸至无穷远。缓存单元按半径覆盖多个格。
+    if ((Bits & 0x80000000u)==0u)
+    {
+        float Size = 640.f;
+        float2 P = Position.xy - View.TranslatedWorldCameraOrigin.xy;
+        uint2 Lo = uint2(clamp((P - Margin) / Size + 2.f, 0.f, 3.f));
+        if (Margin == 0.f) return (Bits & (1u << (Lo.x + 4u*Lo.y))) != 0u;
+        uint2 Hi = uint2(clamp((P + Margin) / Size + 2.f, 0.f, 3.f));
+        uint Row = ((2u << Hi.x)-1u) & ~((1u << Lo.x)-1u);
+        uint Rows = (0xffffu << (4u*Lo.y)) & ((16u << (4u*Hi.y))-1u);
+        return (Bits & Rows & (Row*0x1111u)) != 0u;
+    }
+#endif
+    float3 Center = (float3(Bits&31u,(Bits>>5u)&31u,(Bits>>10u)&7u)-float3(16,16,4))*64.f;
+    float Code = 1u+((Bits>>13u)&7u);
+#ifdef LF_WORLD_GI
+    Code += max(0.f,Code-4.f);
+#endif
+    float Radius = Code*64.f + Margin;
+    float3 Offset = Position - View.TranslatedWorldCameraOrigin - Center;
+    return dot(Offset,Offset) <= Radius*Radius;
+}
+#endif

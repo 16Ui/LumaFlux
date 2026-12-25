@@ -1,0 +1,8 @@
+{
+ "FileVersion":3,"Version":1,"VersionName":"1.0","FriendlyName":"LumaFlux GI",
+ "CanContainContent":false,
+ "Modules":[
+  {"Name":"LumaFluxGI","Type":"Runtime","LoadingPhase":"PostConfigInit"},
+  {"Name":"LumaFluxEditor","Type":"Editor","LoadingPhase":"PostEngineInit"}
+ ]
+}
